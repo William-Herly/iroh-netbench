@@ -84,6 +84,8 @@ pub struct LatencyReport {
 /// Application datagram echo results.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LossReport {
+    /// Target number of probes to submit.
+    pub target: u64,
     /// Unique probes sent.
     pub sent: u64,
     /// Unique probe echoes received before timeout.

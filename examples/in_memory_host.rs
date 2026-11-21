@@ -337,11 +337,9 @@ mod tests {
         let mut observed_live_timeout = false;
         while let Some(event) = test.next().await {
             match event {
-                NetBenchEvent::LossSample(sample) if sample.timed_out > 0 => {
-                    assert!(
-                        sample.outstanding > 0,
-                        "later probes must still be in flight"
-                    );
+                NetBenchEvent::LossSample(sample)
+                    if sample.timed_out > 0 && sample.outstanding > 0 =>
+                {
                     observed_live_timeout = true;
                 }
                 NetBenchEvent::LossFinished(_) => break,
@@ -350,7 +348,7 @@ mod tests {
         }
         assert!(
             observed_live_timeout,
-            "confirmed timeout must be visible before the loss phase finishes"
+            "confirmed timeouts must be visible while later probes are still in flight"
         );
         test.cancel();
         drop(test);

@@ -4,23 +4,18 @@ use std::{
     collections::HashSet,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
-use tokio::{
-    sync::Semaphore,
-    task::{JoinHandle, JoinSet},
-    time::{Instant, MissedTickBehavior},
-};
+use tokio::{sync::Semaphore, task::JoinHandle, time::Instant};
 
 use crate::{
     Error, NetBenchFlow, NetBenchReceiveStream, NetBenchSendStream, NetBenchSession,
     PROTOCOL_VERSION, Result,
-    config::{
-        THROUGHPUT_SAMPLE_INTERVAL, latency_probe_budget, loaded_probe_budget, loss_probe_budget,
-    },
+    config::{latency_probe_budget, loaded_probe_budget, loss_probe_budget},
+    throughput::{self, CLEANUP_TIMEOUT, Observation, SETUP_TIMEOUT, Window},
     wire::{
         Capabilities, ControlMessage, ErrorCode, PROBE_MAGIC, Probe, ProbeKind, ServerLimits,
         read_control, write_control,
@@ -30,8 +25,6 @@ use crate::{
 const DEFAULT_MAX_CHUNK_SIZE: u32 = 1024 * 1024;
 const DOWNLOAD_STREAM_MAGIC: u8 = 0x44;
 const UPLOAD_STREAM_MAGIC: u8 = 0x55;
-const THROUGHPUT_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
-const THROUGHPUT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 type SendStream = Box<dyn NetBenchSendStream>;
 type RecvStream = Box<dyn NetBenchReceiveStream>;
 
@@ -206,13 +199,22 @@ impl NetBenchResponder {
     fn validate_throughput(
         &self,
         duration_ms: u32,
+        warmup_ms: Option<u32>,
         streams: u16,
         chunk_size: u32,
-    ) -> Result<Duration> {
+    ) -> Result<Window> {
         if self.throughput_policy() == ThroughputPolicy::Deny || self.parallel_streams == 0 {
             return Err(Error::ThroughputDeniedByPeer);
         }
-        let duration = self.validate_phase(duration_ms)?;
+        let warmup_ms = warmup_ms.ok_or(Error::ContinuousThroughputUnsupported)?;
+        self.validate_phase(duration_ms)?;
+        let total_ms = duration_ms
+            .checked_add(warmup_ms)
+            .ok_or(Error::DurationLimitExceeded {
+                requested: Duration::from_millis(u64::from(duration_ms) + u64::from(warmup_ms)),
+                maximum: self.test_duration,
+            })?;
+        self.validate_phase(total_ms)?;
         if streams == 0 || streams > self.parallel_streams {
             return Err(Error::Protocol(format!(
                 "stream count {streams} is outside 1..={}",
@@ -225,7 +227,10 @@ impl NetBenchResponder {
                 self.chunk_size
             )));
         }
-        Ok(duration)
+        Ok(Window {
+            warmup: Duration::from_millis(u64::from(warmup_ms)),
+            measurement: Duration::from_millis(u64::from(duration_ms)),
+        })
     }
 
     #[allow(
@@ -283,6 +288,7 @@ impl NetBenchResponder {
             &ControlMessage::ServerHello {
                 selected_version: PROTOCOL_VERSION,
                 limits: self.limits(),
+                continuous_throughput: true,
                 capabilities: Capabilities {
                     datagram_probes: connection.max_datagram_size().is_some(),
                     loaded_latency: true,
@@ -360,156 +366,67 @@ impl NetBenchResponder {
                     duration_ms,
                     streams,
                     chunk_size,
+                    warmup_ms,
                 } => {
                     if let Some(probe) = &active_probe {
-                        let error = Error::Protocol(format!(
+                        Err(Error::Protocol(format!(
                             "cannot start download test {test_id} while probe test {} is active",
                             probe.test_id
-                        ));
-                        send_error_best_effort(
-                            &mut control_send,
-                            ErrorCode::InvalidRequest,
-                            error.to_string(),
-                        )
-                        .await;
-                        return Err(error);
-                    }
-                    let duration = match self.validate_throughput(duration_ms, streams, chunk_size)
-                    {
-                        Ok(duration) => duration,
-                        Err(error) => {
-                            send_error_best_effort(
-                                &mut control_send,
-                                ErrorCode::InvalidRequest,
-                                error.to_string(),
-                            )
-                            .await;
-                            return Err(error);
+                        )))
+                    } else {
+                        match self.validate_throughput(duration_ms, warmup_ms, streams, chunk_size)
+                        {
+                            Ok(window) => {
+                                serve_download(
+                                    connection.clone(),
+                                    &session,
+                                    &mut control_send,
+                                    &mut control_recv,
+                                    test_id,
+                                    window,
+                                    streams,
+                                    chunk_size,
+                                )
+                                .await
+                            }
+                            Err(error) => Err(error),
                         }
-                    };
-                    let phase_timeout = duration
-                        .saturating_add(THROUGHPUT_SETUP_TIMEOUT)
-                        .saturating_add(THROUGHPUT_CLEANUP_TIMEOUT);
-                    tokio::time::timeout(phase_timeout, async {
-                        let download_streams =
-                            open_download_streams(connection.clone(), streams).await?;
-                        write_control(&mut control_send, &ControlMessage::TestReady { test_id })
-                            .await?;
-                        expect_test_ready(&mut control_recv, test_id).await?;
-                        let probe = ProbeEchoTask::spawn(
-                            Arc::clone(&session),
-                            test_id,
-                            duration.saturating_add(THROUGHPUT_CLEANUP_TIMEOUT),
-                            loaded_probe_budget(duration),
-                        );
-                        let download = send_download(
-                            download_streams,
-                            duration,
-                            usize::try_from(chunk_size).map_err(Error::network)?,
-                        )
-                        .await;
-                        let probe_result = probe.stop().await;
-                        let (bytes, elapsed) = download?;
-                        probe_result?;
-                        tracing::debug!(
-                            test_id,
-                            direction = "download",
-                            received_bytes = bytes,
-                            measurement_duration = ?elapsed,
-                            "throughput data tasks completed; queueing completion on the prioritized control stream"
-                        );
-                        write_control(
-                            &mut control_send,
-                            &ControlMessage::TestFinished {
-                                test_id,
-                                received_bytes: bytes,
-                                duration_ns: duration_ns(elapsed),
-                            },
-                        )
-                        .await
-                    })
-                    .await
-                    .map_err(|_| Error::Timeout {
-                        stage: "download phase",
-                    })?
+                    }
                 }
                 ControlMessage::StartUpload {
                     test_id,
                     duration_ms,
                     streams,
                     chunk_size,
+                    warmup_ms,
                 } => {
                     if let Some(probe) = &active_probe {
-                        let error = Error::Protocol(format!(
+                        Err(Error::Protocol(format!(
                             "cannot start upload test {test_id} while probe test {} is active",
                             probe.test_id
-                        ));
-                        send_error_best_effort(
-                            &mut control_send,
-                            ErrorCode::InvalidRequest,
-                            error.to_string(),
-                        )
-                        .await;
-                        return Err(error);
-                    }
-                    let duration = match self.validate_throughput(duration_ms, streams, chunk_size)
-                    {
-                        Ok(duration) => duration,
-                        Err(error) => {
-                            send_error_best_effort(
-                                &mut control_send,
-                                ErrorCode::InvalidRequest,
-                                error.to_string(),
-                            )
-                            .await;
-                            return Err(error);
+                        )))
+                    } else {
+                        match self.validate_throughput(duration_ms, warmup_ms, streams, chunk_size)
+                        {
+                            Ok(window) => {
+                                serve_upload(
+                                    connection.clone(),
+                                    &session,
+                                    &mut control_send,
+                                    test_id,
+                                    window,
+                                    streams,
+                                )
+                                .await
+                            }
+                            Err(error) => Err(error),
                         }
-                    };
-                    let phase_timeout = duration
-                        .saturating_add(THROUGHPUT_SETUP_TIMEOUT)
-                        .saturating_add(THROUGHPUT_CLEANUP_TIMEOUT);
-                    tokio::time::timeout(phase_timeout, async {
-                        let upload_streams =
-                            accept_upload_streams(connection.clone(), streams).await?;
-                        write_control(&mut control_send, &ControlMessage::TestReady { test_id })
-                            .await?;
-                        let probe = ProbeEchoTask::spawn(
-                            Arc::clone(&session),
-                            test_id,
-                            duration.saturating_add(THROUGHPUT_CLEANUP_TIMEOUT),
-                            loaded_probe_budget(duration),
-                        );
-                        let upload =
-                            receive_upload(upload_streams, &mut control_send, test_id, duration)
-                                .await;
-                        let probe_result = probe.stop().await;
-                        let (bytes, elapsed) = upload?;
-                        probe_result?;
-                        tracing::debug!(
-                            test_id,
-                            direction = "upload",
-                            received_bytes = bytes,
-                            measurement_duration = ?elapsed,
-                            "throughput data tasks completed; queueing completion on the prioritized control stream"
-                        );
-                        write_control(
-                            &mut control_send,
-                            &ControlMessage::TestFinished {
-                                test_id,
-                                received_bytes: bytes,
-                                duration_ns: duration_ns(elapsed),
-                            },
-                        )
-                        .await
-                    })
-                    .await
-                    .map_err(|_| Error::Timeout {
-                        stage: "upload phase",
-                    })?
+                    }
                 }
                 ControlMessage::ClientHello { .. }
                 | ControlMessage::ServerHello { .. }
                 | ControlMessage::TestReady { .. }
+                | ControlMessage::MeasurementStarted { .. }
                 | ControlMessage::ThroughputProgress { .. }
                 | ControlMessage::TestFinished { .. }
                 | ControlMessage::FlowFinishedAck
@@ -679,46 +596,126 @@ async fn echo_datagrams(
 
 async fn send_error_best_effort(control_send: &mut SendStream, code: ErrorCode, message: String) {
     let _ = tokio::time::timeout(
-        THROUGHPUT_CLEANUP_TIMEOUT,
+        CLEANUP_TIMEOUT,
         write_control(control_send, &ControlMessage::Error { code, message }),
     )
     .await;
 }
 
-async fn send_download(
-    streams: Vec<SendStream>,
-    duration: Duration,
-    chunk_size: usize,
-) -> Result<(u64, Duration)> {
-    let total = Arc::new(AtomicU64::new(0));
-    let started = Instant::now();
-    let deadline = started + duration;
-    let chunk = Arc::new(vec![0xA5; chunk_size]);
-    let mut tasks = JoinSet::new();
+#[allow(
+    clippy::too_many_arguments,
+    reason = "download coordinates one control phase and its data streams"
+)]
+async fn serve_download(
+    connection: Connection,
+    session: &Arc<dyn NetBenchSession>,
+    control_send: &mut SendStream,
+    control_recv: &mut RecvStream,
+    test_id: u64,
+    window: Window,
+    streams: u16,
+    chunk_size: u32,
+) -> Result<()> {
+    let streams = tokio::time::timeout(SETUP_TIMEOUT, async {
+        let streams = open_download_streams(connection, streams).await?;
+        write_control(control_send, &ControlMessage::TestReady { test_id }).await?;
+        expect_test_ready(control_recv, test_id).await?;
+        Ok::<_, Error>(streams)
+    })
+    .await
+    .map_err(|_| Error::Timeout {
+        stage: "download readiness",
+    })??;
+    let budget = window.total() + SETUP_TIMEOUT;
+    let probe = ProbeEchoTask::spawn(
+        Arc::clone(session),
+        test_id,
+        budget + CLEANUP_TIMEOUT,
+        loaded_probe_budget(window.measurement),
+    );
+    throughput::send(
+        streams,
+        Instant::now() + budget,
+        usize::try_from(chunk_size).map_err(Error::network)?,
+    )
+    .await?;
+    probe.stop().await?;
+    write_control(
+        control_send,
+        &ControlMessage::TestFinished {
+            test_id,
+            received_bytes: 0,
+            duration_ns: duration_ns(window.measurement),
+        },
+    )
+    .await
+}
 
-    for mut stream in streams {
-        let total = Arc::clone(&total);
-        let chunk = Arc::clone(&chunk);
-        tasks.spawn(async move {
-            while Instant::now() < deadline {
-                match tokio::time::timeout_at(deadline, stream.write(&chunk)).await {
-                    Ok(Ok(written)) => {
-                        total.fetch_add(written as u64, Ordering::Relaxed);
-                    }
-                    Ok(Err(Error::FlowStopped)) | Err(_) => break,
-                    Ok(Err(error)) => return Err(error),
-                }
-            }
-            stream.cancel();
-            Result::<()>::Ok(())
-        });
-    }
+async fn serve_upload(
+    connection: Connection,
+    session: &Arc<dyn NetBenchSession>,
+    control_send: &mut SendStream,
+    test_id: u64,
+    window: Window,
+    streams: u16,
+) -> Result<()> {
+    let streams = tokio::time::timeout(SETUP_TIMEOUT, accept_upload_streams(connection, streams))
+        .await
+        .map_err(|_| Error::Timeout {
+            stage: "upload readiness",
+        })??;
+    write_control(control_send, &ControlMessage::TestReady { test_id }).await?;
+    let probe = ProbeEchoTask::spawn(
+        Arc::clone(session),
+        test_id,
+        window.total() + SETUP_TIMEOUT + CLEANUP_TIMEOUT,
+        loaded_probe_budget(window.measurement),
+    );
+    let bytes = tokio::time::timeout(window.total() + SETUP_TIMEOUT + CLEANUP_TIMEOUT, async {
+        throughput::receive(
+            streams,
+            window,
+            UploadObserver {
+                send: control_send,
+                test_id,
+            },
+        )
+        .await
+    })
+    .await
+    .map_err(|_| Error::Timeout {
+        stage: "upload measurement",
+    })??;
+    probe.stop().await?;
+    write_control(
+        control_send,
+        &ControlMessage::TestFinished {
+            test_id,
+            received_bytes: bytes,
+            duration_ns: duration_ns(window.measurement),
+        },
+    )
+    .await
+}
 
-    while let Some(result) = tasks.join_next().await {
-        result.map_err(Error::network)??;
+struct UploadObserver<'a> {
+    send: &'a mut SendStream,
+    test_id: u64,
+}
+
+impl throughput::Observer for UploadObserver<'_> {
+    async fn observe(&mut self, observation: Observation) -> Result<()> {
+        let test_id = self.test_id;
+        let message = match observation {
+            Observation::Started => ControlMessage::MeasurementStarted { test_id },
+            Observation::Sample { elapsed, bytes } => ControlMessage::ThroughputProgress {
+                test_id,
+                received_bytes: bytes,
+                duration_ns: duration_ns(elapsed),
+            },
+        };
+        write_control(self.send, &message).await
     }
-    tokio::time::sleep_until(deadline).await;
-    Ok((total.load(Ordering::Relaxed), duration))
 }
 
 async fn open_download_streams(connection: Connection, streams: u16) -> Result<Vec<SendStream>> {
@@ -757,67 +754,6 @@ async fn accept_upload_streams(connection: Connection, streams: u16) -> Result<V
         accepted.push(stream);
     }
     Ok(accepted)
-}
-
-async fn receive_upload(
-    streams: Vec<RecvStream>,
-    control_send: &mut SendStream,
-    test_id: u64,
-    duration: Duration,
-) -> Result<(u64, Duration)> {
-    let total = Arc::new(AtomicU64::new(0));
-    let mut tasks = JoinSet::new();
-
-    let started = Instant::now();
-    let deadline = started + duration;
-    for mut stream in streams {
-        let total = Arc::clone(&total);
-        tasks.spawn(async move {
-            let mut buffer = vec![0_u8; 64 * 1024];
-            while Instant::now() < deadline {
-                match tokio::time::timeout_at(deadline, stream.read(&mut buffer)).await {
-                    Ok(Ok(read)) if read > 0 && Instant::now() <= deadline => {
-                        total.fetch_add(read as u64, Ordering::Relaxed);
-                    }
-                    Ok(Ok(_) | Err(Error::FlowStopped)) | Err(_) => break,
-                    Ok(Err(error)) => return Err(error),
-                }
-            }
-            stream.cancel();
-            Result::<()>::Ok(())
-        });
-    }
-    let mut ticker = tokio::time::interval(THROUGHPUT_SAMPLE_INTERVAL);
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    ticker.tick().await;
-    while !tasks.is_empty() {
-        tokio::select! {
-            result = tasks.join_next() => {
-                if let Some(result) = result {
-                    result.map_err(Error::network)??;
-                }
-            }
-            _ = ticker.tick() => {
-                tokio::time::timeout_at(
-                    deadline + THROUGHPUT_CLEANUP_TIMEOUT,
-                    write_control(
-                        control_send,
-                        &ControlMessage::ThroughputProgress {
-                            test_id,
-                            received_bytes: total.load(Ordering::Relaxed),
-                            duration_ns: duration_ns(started.elapsed().min(duration)),
-                        },
-                    ),
-                )
-                .await
-                .map_err(|_| Error::Timeout {
-                    stage: "upload progress",
-                })??;
-            }
-        }
-    }
-    tokio::time::sleep_until(deadline).await;
-    Ok((total.load(Ordering::Relaxed), duration))
 }
 
 fn duration_ms(duration: Duration) -> u32 {
@@ -971,14 +907,13 @@ mod tests {
 
     #[tokio::test]
     async fn receiver_deadline_stop_is_a_clean_download_terminal() {
-        let result = send_download(
+        throughput::send(
             vec![Box::new(PeerStoppedSend)],
-            Duration::from_millis(1),
+            Instant::now() + Duration::from_millis(1),
             1024,
         )
         .await
         .unwrap();
-        assert_eq!(result.0, 0);
     }
 
     #[test]
@@ -1042,6 +977,34 @@ mod tests {
         assert!(matches!(
             error,
             Error::Network(message) if message == "dispatcher closed"
+        ));
+    }
+    #[tokio::test]
+    async fn prior_throughput_request_is_rejected_before_opening_data_streams() {
+        let hello = ControlMessage::ClientHello {
+            protocol_versions: vec![PROTOCOL_VERSION],
+            capabilities: Capabilities::default(),
+        };
+        let previous_download = ControlMessage::StartDownload {
+            test_id: 1,
+            duration_ms: 5000,
+            streams: 4,
+            chunk_size: 65_536,
+            warmup_ms: None,
+        };
+        let mut bytes = control_frame(&hello);
+        bytes.extend(control_frame(&previous_download));
+        let flow = NetBenchFlow::new(
+            Arc::new(ProbeSession::default()),
+            Box::new(SinkSend),
+            Box::new(ScriptedReceive {
+                bytes,
+                terminal: None,
+            }),
+        );
+        assert!(matches!(
+            NetBenchResponder::default().serve(flow).await,
+            Err(Error::ContinuousThroughputUnsupported)
         ));
     }
 }

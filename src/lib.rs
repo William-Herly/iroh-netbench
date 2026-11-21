@@ -10,6 +10,7 @@ mod initiator;
 mod report;
 mod responder;
 mod statistics;
+mod throughput;
 mod wire;
 
 pub use config::{NetBenchConfig, NetBenchProbeConfig};

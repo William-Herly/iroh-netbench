@@ -2,16 +2,13 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use tokio::{
     sync::mpsc,
-    task::{AbortHandle, JoinHandle, JoinSet},
+    task::{AbortHandle, JoinHandle},
     time::{Instant, MissedTickBehavior},
 };
 
@@ -22,17 +19,17 @@ use crate::{
     NetBenchSession, NetBenchTelemetry, PROTOCOL_VERSION, PathKind, Result, SCHEMA_VERSION,
     ThroughputDirection, ThroughputReport, ThroughputSample, TransportReport,
     config::{
-        LOADED_LATENCY_INTERVAL, MAX_PROBE_RATE_PER_SECOND, THROUGHPUT_SAMPLE_INTERVAL,
-        latency_probe_budget, loaded_probe_budget, loss_probe_budget,
+        LOADED_LATENCY_INTERVAL, MAX_PROBE_RATE_PER_SECOND, latency_probe_budget,
+        loaded_probe_budget, loss_probe_budget,
     },
     statistics::latency_report,
+    throughput::{self, CLEANUP_TIMEOUT, Observation, SETUP_TIMEOUT, Window},
     wire::{
         Capabilities, ControlMessage, PROBE_MAGIC, Probe, ProbeKind, read_control, write_control,
     },
 };
 
 const PATH_OBSERVATION_INTERVAL: Duration = Duration::from_millis(250);
-const THROUGHPUT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 type SendStream = Box<dyn NetBenchSendStream>;
 type RecvStream = Box<dyn NetBenchReceiveStream>;
 
@@ -341,6 +338,7 @@ async fn run_benchmark(
         selected_version,
         limits,
         capabilities,
+        continuous_throughput,
     } = hello
     else {
         return Err(peer_or_protocol_error(hello));
@@ -361,6 +359,15 @@ async fn run_benchmark(
     }
     if let Err(error) = validate_against_server_limits(&config, limits) {
         return finish_with_error(&mut control_send, &mut control_recv, error).await;
+    }
+
+    if !continuous_throughput {
+        return finish_with_error(
+            &mut control_send,
+            &mut control_recv,
+            Error::ContinuousThroughputUnsupported,
+        )
+        .await;
     }
 
     stage.set("path stabilization");
@@ -449,96 +456,73 @@ async fn run_benchmark(
         .await;
     test_id += 1;
 
-    if !config.download_warmup.is_zero() {
-        stage.set("download warm-up");
-        events.send(NetBenchEvent::DownloadWarmupStarted);
-        let _ = download_phase(
-            &connection,
-            &mut control_send,
-            &mut control_recv,
-            test_id,
-            config.download_warmup,
-            config.parallel_streams,
-            config.chunk_size,
-            None,
-        )
-        .await?;
-        test_id += 1;
-    }
-
     stage.set("download throughput");
-    events.send(NetBenchEvent::DownloadStarted);
+    let download_window = Window {
+        warmup: wire_duration(config.download_warmup),
+        measurement: wire_duration(config.download_duration),
+    };
+    let (download_started, start_download_probes) = tokio::sync::oneshot::channel();
     let download_future = download_phase(
         &connection,
         &mut control_send,
         &mut control_recv,
         test_id,
-        config.download_duration,
+        download_window,
         config.parallel_streams,
         config.chunk_size,
-        Some(events.clone()),
+        events,
+        download_started,
     );
-    let download_probe_future = measure_probes(
-        connection.clone(),
+    let download_probe_future = measure_loaded_latency(
+        &connection,
         test_id,
-        config.download_duration,
-        LOADED_LATENCY_INTERVAL,
-        loaded_probe_budget(config.download_duration),
+        download_window.measurement,
         config.probe_timeout,
-        ProbeEventMode::Latency(events.clone()),
+        events,
+        start_download_probes,
     );
     let (download, download_loaded) = tokio::try_join!(download_future, download_probe_future)?;
     test_id += 1;
 
-    if !config.upload_warmup.is_zero() {
-        stage.set("upload warm-up");
-        events.send(NetBenchEvent::UploadWarmupStarted);
-        if !matches!(
+    if !config.upload_warmup.is_zero()
+        && !matches!(
             selected_path_kind(&connection),
             PathKind::Direct | PathKind::DirectIpv4 | PathKind::DirectIpv6
-        ) {
-            let _ = stabilize_path(
-                &connection,
-                config.path_stabilization_timeout,
-                connect_started,
-                events,
-            )
-            .await;
-        }
-        let _ = upload_phase(
-            &connection,
-            &mut control_send,
-            &mut control_recv,
-            test_id,
-            config.upload_warmup,
-            config.parallel_streams,
-            config.chunk_size,
-            None,
         )
-        .await?;
-        test_id += 1;
+    {
+        let _ = stabilize_path(
+            &connection,
+            config.path_stabilization_timeout,
+            connect_started,
+            events,
+        )
+        .await;
     }
 
     stage.set("upload throughput");
-    events.send(NetBenchEvent::UploadStarted);
+    let upload_window = Window {
+        warmup: wire_duration(config.upload_warmup),
+        measurement: wire_duration(config.upload_duration),
+    };
+    let (upload_started, start_upload_probes) = tokio::sync::oneshot::channel();
     let upload_future = upload_phase(
         &connection,
         &mut control_send,
         &mut control_recv,
         test_id,
-        config.upload_duration,
+        upload_window,
         config.parallel_streams,
         config.chunk_size,
-        Some(events.clone()),
+        events,
+        upload_started,
     );
-    let upload_probe_future = measure_probes(
-        connection.clone(),
+    let upload_probe_future = measure_loaded_latency(
+        &connection,
         test_id,
-        config.upload_duration,
-        LOADED_LATENCY_INTERVAL,
-        loaded_probe_budget(config.upload_duration),
+        upload_window.measurement,
         config.probe_timeout,
-        ProbeEventMode::Latency(events.clone()),
+        events,
+        start_upload_probes,
     );
     let (upload, upload_loaded) = tokio::try_join!(upload_future, upload_probe_future)?;
 
@@ -616,6 +600,7 @@ async fn run_probe_benchmark(
         selected_version,
         limits,
         capabilities,
+        ..
     } = hello
     else {
         return Err(peer_or_protocol_error(hello));
@@ -775,8 +760,10 @@ fn validate_against_server_limits(
     for duration in [
         config.latency_duration,
         config.loss_duration,
-        config.download_duration,
-        config.upload_duration,
+        config
+            .download_warmup
+            .saturating_add(config.download_duration),
+        config.upload_warmup.saturating_add(config.upload_duration),
         config.download_warmup,
         config.upload_warmup,
     ] {
@@ -922,6 +909,7 @@ enum ProbeEventMode {
 struct ProbeResults {
     sent: u64,
     received: u64,
+    target: u64,
     duplicated: u64,
     reordered: u64,
     rtts: Vec<Duration>,
@@ -935,6 +923,7 @@ impl ProbeResults {
     fn loss_report(&self) -> LossReport {
         let timed_out = self.sent.saturating_sub(self.received);
         LossReport {
+            target: self.target,
             sent: self.sent,
             received: self.received,
             timed_out,
@@ -949,6 +938,10 @@ impl ProbeResults {
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one select loop owns probe admission, reception and deadlines"
+)]
 async fn measure_probes(
     connection: Connection,
     test_id: u64,
@@ -965,7 +958,12 @@ async fn measure_probes(
     }
 
     let started = Instant::now();
-    let send_deadline = started + duration;
+    let fixed_count = matches!(&mode, ProbeEventMode::Loss(_));
+    let mut send_deadline = started + duration;
+    if fixed_count {
+        // Permit ordinary scheduler jitter without breaking cadence or extending a stalled send indefinitely.
+        send_deadline += crate::config::LOSS_SEND_ALLOWANCE;
+    }
     let final_deadline = send_deadline + timeout;
     let mut ticker = tokio::time::interval_at(started, interval.max(Duration::from_millis(1)));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -980,6 +978,9 @@ async fn measure_probes(
     let mut reordered = 0_u64;
     let mut highest_received = None::<u64>;
     let mut rtts = Vec::new();
+    let mut sending_probe = false;
+    let submission = send_probe(&connection, test_id, sequence, send_deadline);
+    tokio::pin!(submission);
 
     loop {
         let now = Instant::now();
@@ -987,23 +988,34 @@ async fn measure_probes(
             break;
         }
         let sending = sequence < max_requests && now < send_deadline;
-        if !sending && loss_progress(&sent_at, &received, now, timeout).outstanding == 0 {
+        if !sending
+            && !sending_probe
+            && loss_progress(max_requests, &sent_at, &received, now, timeout).outstanding == 0
+        {
             break;
         }
         tokio::select! {
-            _ = ticker.tick(), if sending => {
-                if let Some(sent) = send_probe(&connection, test_id, sequence, send_deadline).await? {
+            biased;
+            result = &mut submission, if sending_probe => {
+                sending_probe = false;
+                if let Some(sent) = result? {
                     sent_at.insert(sequence, sent);
                     sequence += 1;
-                    if sequence == 1 && matches!(&mode, ProbeEventMode::Loss(_)) {
-                        emit_loss_progress(&mode, &sent_at, &received, timeout);
+                    submission.set(send_probe(&connection, test_id, sequence, send_deadline));
+                    if fixed_count {
+                        ticker.reset_at(sent + interval);
+                    }
+                    if sequence == 1 && fixed_count {
+                        emit_loss_progress(&mode, max_requests, &sent_at, &received, timeout);
                         progress_ticker.reset();
                     }
                 }
             }
-            () = tokio::time::sleep_until(send_deadline), if sending => {}
-            _ = progress_ticker.tick(), if matches!(&mode, ProbeEventMode::Loss(_)) => {
-                emit_loss_progress(&mode, &sent_at, &received, timeout);
+            () = tokio::time::sleep_until(final_deadline) => break,
+            () = tokio::time::sleep_until(send_deadline), if sending && !sending_probe => {}
+            _ = ticker.tick(), if sending && !sending_probe => sending_probe = true,
+            _ = progress_ticker.tick(), if fixed_count => {
+                emit_loss_progress(&mode, max_requests, &sent_at, &received, timeout);
             }
             datagram = connection.read_datagram() => {
                 let bytes = datagram.map_err(Error::network)?;
@@ -1036,11 +1048,11 @@ async fn measure_probes(
                     ProbeEventMode::Loss(_) => {}
                 }
             }
-            () = tokio::time::sleep_until(final_deadline) => break,
         }
     }
 
     Ok(ProbeResults {
+        target: max_requests,
         sent: sequence,
         received: received.len() as u64,
         duplicated,
@@ -1076,12 +1088,14 @@ async fn send_probe(
 
 fn emit_loss_progress(
     mode: &ProbeEventMode,
+    target: u64,
     sent_at: &HashMap<u64, Instant>,
     received: &HashSet<u64>,
     timeout: Duration,
 ) {
     if let ProbeEventMode::Loss(events) = mode {
         events.send(NetBenchEvent::LossSample(loss_progress(
+            target,
             sent_at,
             received,
             Instant::now(),
@@ -1095,6 +1109,7 @@ fn emit_loss_progress(
     reason = "progress ratios are intentionally reported as f64"
 )]
 fn loss_progress(
+    target: u64,
     sent_at: &HashMap<u64, Instant>,
     received: &HashSet<u64>,
     now: Instant,
@@ -1109,6 +1124,7 @@ fn loss_progress(
         .count() as u64;
     let received = received.len() as u64;
     LossSample {
+        target,
         sent,
         received,
         timed_out,
@@ -1122,219 +1138,241 @@ fn loss_progress(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn measure_loaded_latency(
+    connection: &Connection,
+    test_id: u64,
+    duration: Duration,
+    timeout: Duration,
+    events: &EventSink,
+    started: tokio::sync::oneshot::Receiver<()>,
+) -> Result<ProbeResults> {
+    // The throughput future owns the typed setup error if no measurement began.
+    if started.await.is_err() {
+        return std::future::pending().await;
+    }
+    measure_probes(
+        connection.clone(),
+        test_id,
+        duration,
+        LOADED_LATENCY_INTERVAL,
+        loaded_probe_budget(duration),
+        timeout,
+        ProbeEventMode::Latency(events.clone()),
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one direction owns its control and probe handoff"
+)]
 async fn download_phase(
     connection: &Connection,
     control_send: &mut SendStream,
     control_recv: &mut RecvStream,
     test_id: u64,
-    duration: Duration,
+    window: Window,
     streams: u16,
     chunk_size: u32,
-    events: Option<EventSink>,
+    events: &EventSink,
+    probe_start: tokio::sync::oneshot::Sender<()>,
 ) -> Result<ThroughputReport> {
     write_control(
         control_send,
         &ControlMessage::StartDownload {
             test_id,
-            duration_ms: duration_ms(duration),
+            duration_ms: duration_ms(window.measurement),
             streams,
             chunk_size,
+            warmup_ms: Some(duration_ms(window.warmup)),
         },
     )
     .await?;
 
-    let total = Arc::new(AtomicU64::new(0));
-    let mut download_streams = Vec::with_capacity(usize::from(streams));
-    for _ in 0..streams {
-        let mut stream = connection.accept_uni().await?;
-        let mut magic = [0_u8; 1];
-        stream.read_exact(&mut magic).await?;
-        if magic[0] != 0x44 {
-            return Err(Error::Protocol(
-                "download stream has an invalid pre-measurement header".to_owned(),
-            ));
-        }
-        download_streams.push(stream);
-    }
-    expect_ready(control_recv, test_id).await?;
-    write_control(control_send, &ControlMessage::TestReady { test_id }).await?;
-
-    let started = Instant::now();
-    let deadline = started + duration;
-    let sample_task = spawn_sampler(
-        Arc::clone(&total),
-        started,
-        ThroughputDirection::Download,
-        events,
-    );
-    let mut tasks = JoinSet::new();
-    for mut stream in download_streams {
-        let total = Arc::clone(&total);
-        tasks.spawn(async move {
-            let mut buffer = vec![0_u8; 64 * 1024];
-            while Instant::now() < deadline {
-                match tokio::time::timeout_at(deadline, stream.read(&mut buffer)).await {
-                    Ok(Ok(read)) if read > 0 && Instant::now() <= deadline => {
-                        total.fetch_add(read as u64, Ordering::Relaxed);
-                    }
-                    Ok(Ok(_) | Err(Error::FlowStopped)) | Err(_) => break,
-                    Ok(Err(error)) => return Err(error),
-                }
+    let download_streams = tokio::time::timeout(SETUP_TIMEOUT, async {
+        let mut download_streams = Vec::with_capacity(usize::from(streams));
+        for _ in 0..streams {
+            let mut stream = connection.accept_uni().await?;
+            let mut magic = [0_u8; 1];
+            stream.read_exact(&mut magic).await?;
+            if magic[0] != 0x44 {
+                return Err(Error::Protocol(
+                    "download stream has an invalid pre-measurement header".to_owned(),
+                ));
             }
-            stream.cancel();
-            Result::<()>::Ok(())
-        });
-    }
-    while let Some(result) = tasks.join_next().await {
-        result.map_err(Error::network)??;
-    }
-    tokio::time::sleep_until(deadline).await;
-    sample_task.abort_and_wait().await;
-    let bytes = total.load(Ordering::Relaxed);
-    tracing::debug!(
-        test_id,
-        direction = "download",
-        cleanup_timeout = ?THROUGHPUT_CLEANUP_TIMEOUT,
-        "waiting for throughput completion on the prioritized control stream"
-    );
-    tokio::time::timeout(
-        THROUGHPUT_CLEANUP_TIMEOUT,
-        expect_finished(control_recv, test_id),
-    )
+            download_streams.push(stream);
+        }
+        expect_ready(control_recv, test_id).await?;
+        Ok::<_, Error>(download_streams)
+    })
     .await
     .map_err(|_| Error::Timeout {
-        stage: "download cleanup",
+        stage: "download stream setup",
     })??;
-    Ok(throughput_report(bytes, duration, streams))
+
+    if !window.warmup.is_zero() {
+        events.send(NetBenchEvent::DownloadWarmupStarted);
+    }
+    write_control(control_send, &ControlMessage::TestReady { test_id }).await?;
+    let mut probe_start = Some(probe_start);
+    let mut samples = VecDeque::from([(Duration::ZERO, 0)]);
+    let received_bytes =
+        throughput::receive(download_streams, window, |observation| match observation {
+            Observation::Started => {
+                events.send(NetBenchEvent::DownloadStarted);
+                if let Some(started) = probe_start.take() {
+                    let _ = started.send(());
+                }
+            }
+            Observation::Sample { elapsed, bytes } => events.send(NetBenchEvent::DownloadSample(
+                throughput_sample(&mut samples, ThroughputDirection::Download, elapsed, bytes),
+            )),
+        })
+        .await?;
+    tokio::time::timeout(CLEANUP_TIMEOUT, expect_finished(control_recv, test_id))
+        .await
+        .map_err(|_| Error::Timeout {
+            stage: "download cleanup",
+        })??;
+    Ok(throughput_report(
+        received_bytes,
+        window.measurement,
+        streams,
+    ))
 }
 
 #[allow(
-    clippy::cast_precision_loss,
     clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "receiver-confirmed live samples keep the upload state machine explicit"
+    reason = "one direction owns its control and probe handoff"
 )]
 async fn upload_phase(
     connection: &Connection,
     control_send: &mut SendStream,
     control_recv: &mut RecvStream,
     test_id: u64,
-    duration: Duration,
+    window: Window,
     streams: u16,
     chunk_size: u32,
-    events: Option<EventSink>,
+    events: &EventSink,
+    probe_start: tokio::sync::oneshot::Sender<()>,
 ) -> Result<ThroughputReport> {
     write_control(
         control_send,
         &ControlMessage::StartUpload {
             test_id,
-            duration_ms: duration_ms(duration),
+            duration_ms: duration_ms(window.measurement),
             streams,
             chunk_size,
+            warmup_ms: Some(duration_ms(window.warmup)),
         },
     )
     .await?;
 
-    let mut upload_streams = Vec::with_capacity(usize::from(streams));
-    for _ in 0..streams {
-        let mut stream = connection.open_uni().await?;
-        stream.write_all(&[0x55]).await?;
-        upload_streams.push(stream);
-    }
-    expect_ready(control_recv, test_id).await?;
-
-    let started = Instant::now();
-    let deadline = started + duration;
-    let chunk = Arc::new(vec![
-        0x5A;
-        usize::try_from(chunk_size).map_err(Error::network)?
-    ]);
-    let mut tasks = JoinSet::new();
-    for mut stream in upload_streams {
-        let chunk = Arc::clone(&chunk);
-        tasks.spawn(async move {
-            while Instant::now() < deadline {
-                match tokio::time::timeout_at(deadline, stream.write(&chunk)).await {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(Error::FlowStopped)) | Err(_) => break,
-                    Ok(Err(error)) => return Err(error),
-                }
-            }
-            stream.cancel();
-            Result::<()>::Ok(())
-        });
-    }
-    let mut progress = VecDeque::<(Duration, u64)>::from([(Duration::ZERO, 0)]);
-    let cleanup_deadline = deadline + THROUGHPUT_CLEANUP_TIMEOUT;
-    tracing::debug!(
-        test_id,
-        direction = "upload",
-        cleanup_timeout = ?THROUGHPUT_CLEANUP_TIMEOUT,
-        "waiting for throughput completion on the prioritized control stream"
-    );
-    let received_bytes = loop {
-        let message = tokio::time::timeout_at(cleanup_deadline, read_control(control_recv))
-            .await
-            .map_err(|_| Error::Timeout {
-                stage: "upload cleanup",
-            })??;
-        match message {
-            ControlMessage::ThroughputProgress {
-                test_id: received_test_id,
-                received_bytes,
-                duration_ns,
-            } if received_test_id == test_id => {
-                let receiver_elapsed = Duration::from_nanos(duration_ns).min(duration);
-                progress.push_back((receiver_elapsed, received_bytes));
-                while progress.len() > 5 {
-                    progress.pop_front();
-                }
-                let (old_elapsed, old_bytes) = progress.front().copied().unwrap_or_default();
-                let sample_duration = receiver_elapsed.saturating_sub(old_elapsed);
-                let interval_bps = if sample_duration.is_zero() {
-                    0.0
-                } else {
-                    received_bytes.saturating_sub(old_bytes) as f64 * 8.0
-                        / sample_duration.as_secs_f64()
-                };
-                if let Some(events) = &events {
-                    events.send(NetBenchEvent::UploadSample(ThroughputSample {
-                        direction: ThroughputDirection::Upload,
-                        elapsed: receiver_elapsed,
-                        received_bytes,
-                        interval_bps,
-                    }));
-                }
-            }
-            ControlMessage::TestFinished {
-                test_id: received_test_id,
-                received_bytes,
-                ..
-            } if received_test_id == test_id => break received_bytes,
-            ControlMessage::Error { code, message } => {
-                return Err(Error::Peer {
-                    code: code as u16,
-                    message,
-                });
-            }
-            message => {
-                return Err(Error::Protocol(format!(
-                    "expected upload progress or completion, received {message:?}"
-                )));
-            }
+    let upload_streams = tokio::time::timeout(SETUP_TIMEOUT, async {
+        let mut upload_streams = Vec::with_capacity(usize::from(streams));
+        for _ in 0..streams {
+            let mut stream = connection.open_uni().await?;
+            stream.write_all(&[0x55]).await?;
+            upload_streams.push(stream);
         }
-    };
-    tokio::time::timeout_at(cleanup_deadline, async {
-        while let Some(result) = tasks.join_next().await {
-            result.map_err(Error::network)??;
-        }
-        Result::<()>::Ok(())
+        expect_ready(control_recv, test_id).await?;
+        Ok::<_, Error>(upload_streams)
     })
     .await
     .map_err(|_| Error::Timeout {
-        stage: "upload stream cleanup",
+        stage: "upload stream setup",
     })??;
-    Ok(throughput_report(received_bytes, duration, streams))
+
+    if !window.warmup.is_zero() {
+        events.send(NetBenchEvent::UploadWarmupStarted);
+    }
+    let send_deadline = Instant::now() + window.total() + SETUP_TIMEOUT;
+    let send = throughput::send(
+        upload_streams,
+        send_deadline,
+        usize::try_from(chunk_size).map_err(Error::network)?,
+    );
+    let receive_report = async {
+        let mut probe_start = Some(probe_start);
+        let mut samples = VecDeque::from([(Duration::ZERO, 0)]);
+        loop {
+            match read_control(control_recv).await? {
+                ControlMessage::MeasurementStarted { test_id: actual }
+                    if actual == test_id && probe_start.is_some() =>
+                {
+                    events.send(NetBenchEvent::UploadStarted);
+                    if let Some(started) = probe_start.take() {
+                        let _ = started.send(());
+                    }
+                }
+                ControlMessage::ThroughputProgress {
+                    test_id: actual,
+                    received_bytes,
+                    duration_ns,
+                } if actual == test_id && probe_start.is_none() => {
+                    let elapsed = Duration::from_nanos(duration_ns).min(window.measurement);
+                    events.send(NetBenchEvent::UploadSample(throughput_sample(
+                        &mut samples,
+                        ThroughputDirection::Upload,
+                        elapsed,
+                        received_bytes,
+                    )));
+                }
+                ControlMessage::TestFinished {
+                    test_id: actual,
+                    received_bytes,
+                    duration_ns,
+                } if actual == test_id
+                    && probe_start.is_none()
+                    && Duration::from_nanos(duration_ns) == window.measurement =>
+                {
+                    return Ok(received_bytes);
+                }
+                message => return Err(peer_or_protocol_error(message)),
+            }
+        }
+    };
+    let ((), received_bytes) = tokio::time::timeout_at(send_deadline + CLEANUP_TIMEOUT, async {
+        tokio::try_join!(send, receive_report)
+    })
+    .await
+    .map_err(|_| Error::Timeout {
+        stage: "upload completion",
+    })??;
+    Ok(throughput_report(
+        received_bytes,
+        window.measurement,
+        streams,
+    ))
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "reported sample rates use floating point"
+)]
+fn throughput_sample(
+    samples: &mut VecDeque<(Duration, u64)>,
+    direction: ThroughputDirection,
+    elapsed: Duration,
+    received_bytes: u64,
+) -> ThroughputSample {
+    samples.push_back((elapsed, received_bytes));
+    if samples.len() > 5 {
+        samples.pop_front();
+    }
+    let (previous_time, previous_bytes) = samples.front().copied().unwrap_or_default();
+    let duration = elapsed.saturating_sub(previous_time);
+    let interval_bps = if duration.is_zero() {
+        0.0
+    } else {
+        received_bytes.saturating_sub(previous_bytes) as f64 * 8.0 / duration.as_secs_f64()
+    };
+    ThroughputSample {
+        direction,
+        elapsed,
+        received_bytes,
+        interval_bps,
+    }
 }
 
 async fn expect_ready(control_recv: &mut RecvStream, expected_test_id: u64) -> Result<()> {
@@ -1351,58 +1389,6 @@ async fn expect_ready(control_recv: &mut RecvStream, expected_test_id: u64) -> R
             "expected TestReady, received {message:?}"
         ))),
     }
-}
-
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "throughput samples are intentionally reported as f64"
-)]
-fn spawn_sampler(
-    total: Arc<AtomicU64>,
-    started: Instant,
-    direction: ThroughputDirection,
-    events: Option<EventSink>,
-) -> AbortOnDropTask<()> {
-    AbortOnDropTask::new(tokio::spawn(async move {
-        let Some(events) = events else {
-            return;
-        };
-        let mut samples = VecDeque::<(Instant, u64)>::from([(started, 0)]);
-        let mut ticker = tokio::time::interval(THROUGHPUT_SAMPLE_INTERVAL);
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            let now = Instant::now();
-            let bytes = total.load(Ordering::Relaxed);
-            samples.push_back((now, bytes));
-            while samples.len() > 5 {
-                samples.pop_front();
-            }
-            let (previous_time, previous_bytes) = samples.front().copied().unwrap_or((now, bytes));
-            let delta_bytes = bytes.saturating_sub(previous_bytes);
-            let delta_seconds = now.duration_since(previous_time).as_secs_f64();
-            let interval_bps = if delta_seconds > 0.0 {
-                delta_bytes as f64 * 8.0 / delta_seconds
-            } else {
-                0.0
-            };
-            events.send(match direction {
-                ThroughputDirection::Download => NetBenchEvent::DownloadSample(ThroughputSample {
-                    direction,
-                    elapsed: started.elapsed(),
-                    received_bytes: bytes,
-                    interval_bps,
-                }),
-                ThroughputDirection::Upload => NetBenchEvent::UploadSample(ThroughputSample {
-                    direction,
-                    elapsed: started.elapsed(),
-                    received_bytes: bytes,
-                    interval_bps,
-                }),
-            });
-        }
-    }))
 }
 
 #[derive(Clone, Debug)]
@@ -1613,6 +1599,10 @@ fn counter_delta(
             .map_or(CounterDelta::Reset, CounterDelta::Measured),
         _ => CounterDelta::Unavailable,
     }
+}
+
+fn wire_duration(duration: Duration) -> Duration {
+    Duration::from_millis(u64::from(duration_ms(duration)))
 }
 
 fn duration_ms(duration: Duration) -> u32 {

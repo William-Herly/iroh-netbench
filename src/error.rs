@@ -21,6 +21,10 @@ pub enum Error {
     #[error("no mutually supported protocol version")]
     UnsupportedProtocolVersion,
 
+    /// The peer has not enabled the continuous measurement wire capability.
+    #[error("peer must update to support continuous throughput measurement")]
+    ContinuousThroughputUnsupported,
+
     /// A requested test exceeds a server limit.
     #[error("test duration {requested:?} exceeds server limit {maximum:?}")]
     DurationLimitExceeded {

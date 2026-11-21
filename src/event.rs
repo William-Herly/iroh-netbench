@@ -56,6 +56,8 @@ pub struct LatencySample {
 /// Cumulative loss-probe progress.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LossSample {
+    /// Target number of probes to submit.
+    pub target: u64,
     /// Probes sent so far.
     pub sent: u64,
     /// Echoes received so far.

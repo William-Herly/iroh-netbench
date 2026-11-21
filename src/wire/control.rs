@@ -58,6 +58,9 @@ pub enum ControlMessage {
         limits: ServerLimits,
         /// Supported optional features.
         capabilities: Capabilities,
+        /// Receiver-owned continuous throughput. Encoded as a hello extension.
+        #[serde(skip)]
+        continuous_throughput: bool,
     },
     /// Begin idle RTT measurement.
     StartLatency {
@@ -89,6 +92,9 @@ pub enum ControlMessage {
         streams: u16,
         /// Payload chunk size.
         chunk_size: u32,
+        /// Pre-measurement duration on the same data streams, encoded as a phase extension.
+        #[serde(skip)]
+        warmup_ms: Option<u32>,
     },
     /// Begin client-to-server traffic.
     StartUpload {
@@ -100,6 +106,9 @@ pub enum ControlMessage {
         streams: u16,
         /// Payload chunk size.
         chunk_size: u32,
+        /// Pre-measurement duration on the same data streams, encoded as a phase extension.
+        #[serde(skip)]
+        warmup_ms: Option<u32>,
     },
     /// The receiver has accepted all upload streams and is ready to account payload bytes.
     TestReady {
@@ -139,5 +148,10 @@ pub enum ControlMessage {
         code: ErrorCode,
         /// Human-readable context.
         message: String,
+    },
+    /// The receiver's accounting window has opened on the existing throughput streams.
+    MeasurementStarted {
+        /// Active throughput test.
+        test_id: u64,
     },
 }

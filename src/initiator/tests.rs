@@ -199,7 +199,7 @@ fn loss_progress_separates_confirmed_timeout_from_outstanding() {
     ]);
     let received = HashSet::from([2]);
 
-    let sample = loss_progress(&sent_at, &received, now, Duration::from_secs(1));
+    let sample = loss_progress(3, &sent_at, &received, now, Duration::from_secs(1));
     assert_eq!(sample.sent, 3);
     assert_eq!(sample.received, 1);
     assert_eq!(sample.timed_out, 1);
@@ -252,6 +252,9 @@ impl NetBenchSession for ProbeEchoSession {
 
     async fn send_datagram(&self, bytes: Vec<u8>) -> Result<()> {
         let mut probe = postcard::from_bytes::<Probe>(&bytes).unwrap();
+        if probe.test_id == 199 && probe.sequence == 197 {
+            tokio::time::sleep(Duration::from_millis(26)).await;
+        }
         if self.dropped == Some(probe.sequence) {
             return Ok(());
         }
@@ -328,4 +331,51 @@ async fn send_window_expiry_keeps_waiting_for_sent_probes() {
     .unwrap()
     .loss_report();
     assert_eq!((report.sent, report.received, report.timed_out), (1, 1, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delayed_send_still_completes_the_requested_sample_count() {
+    let (sender, _events) = mpsc::channel(32);
+    let started = Instant::now();
+    let report = measure_probes(
+        Connection(Arc::new(ProbeEchoSession::new(None, None, Duration::ZERO))),
+        199,
+        Duration::from_secs(2),
+        Duration::from_millis(10),
+        200,
+        Duration::from_secs(2),
+        ProbeEventMode::Loss(EventSink(sender)),
+    )
+    .await
+    .unwrap()
+    .loss_report();
+    assert_eq!(
+        (report.sent, report.received, report.timed_out),
+        (200, 200, 0)
+    );
+    let elapsed = started.elapsed();
+    assert!(elapsed > Duration::from_secs(2));
+    assert!(elapsed < Duration::from_millis(2100));
+}
+
+#[tokio::test(start_paused = true)]
+async fn blocked_send_does_not_consume_the_previous_response_deadline() {
+    let (sender, _events) = mpsc::channel(32);
+    let session = ProbeEchoSession::new(None, Some(1), Duration::from_millis(30));
+    let started = Instant::now();
+    let report = measure_probes(
+        Connection(Arc::new(session)),
+        1,
+        Duration::from_secs(2),
+        Duration::from_millis(10),
+        200,
+        Duration::from_millis(100),
+        ProbeEventMode::Loss(EventSink(sender)),
+    )
+    .await
+    .unwrap()
+    .loss_report();
+    assert_eq!((report.sent, report.received, report.timed_out), (1, 1, 0));
+    assert!(started.elapsed() >= Duration::from_millis(2250));
+    assert!(started.elapsed() <= Duration::from_millis(2350));
 }

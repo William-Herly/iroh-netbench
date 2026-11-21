@@ -23,9 +23,10 @@ outstanding, and one absent when the deadline expires is timed out. A late echo 
 completed observation.
 
 The initiator and responder use the same probe budget derived from the declared duration and
-cadence. The Quick timeout phase targets up to 200 probes over two seconds at 100 per second.
-The initiator counts only Datagrams admitted by its transport and continues collecting their
-echoes after the send window closes. The report gives the actual number sent.
+cadence. The Quick timeout phase targets 200 probes at 100 per second. Submissions keep their cadence
+after a late wakeup, with a bounded 250 ms allowance beyond the nominal two seconds. The initiator
+collects replies while waiting for transport space and after the send window closes. The report
+gives both the target and the number admitted by the transport.
 
 Interactive callers receive bounded-cadence cumulative `LossSample` progress with sent, received,
 individually confirmed timeout and still-outstanding counts. The live ratio uses only confirmed
@@ -42,7 +43,10 @@ A full run includes Probe measurements and adds:
 - RTT samples while download and upload traffic are active;
 - loaded-latency increase relative to idle p50.
 
-Warm-up bytes and bytes queued after an accounting deadline are excluded. Rates therefore describe
+Each direction uses one set of streams from warm-up through the end of measurement.
+The receiver starts warm-up on the first payload and counts deliveries inside the declared
+measurement window. Quick uses two seconds of warm-up and five seconds of measurement per
+direction. The receiver signals the start of accounting for the loaded RTT probes. Rates therefore describe
 payload delivered during the declared window, not link-layer capacity or provider billing bytes.
 
 The receiver may stop a throughput Stream at the accounting deadline. `FlowStopped` is considered a
