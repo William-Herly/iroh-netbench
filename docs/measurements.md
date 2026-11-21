@@ -22,6 +22,11 @@ two seconds: an echo arriving before the deadline is received, one still within 
 outstanding, and one absent when the deadline expires is timed out. A late echo does not reverse the
 completed observation.
 
+The initiator and responder use the same probe budget derived from the declared duration and
+cadence. The Quick timeout phase targets up to 200 probes over two seconds at 100 per second.
+The initiator counts only Datagrams admitted by its transport and continues collecting their
+echoes after the send window closes. The report gives the actual number sent.
+
 Interactive callers receive bounded-cadence cumulative `LossSample` progress with sent, received,
 individually confirmed timeout and still-outstanding counts. The live ratio uses only confirmed
 timeouts; an in-flight probe is never prematurely classified as loss. One terminal `LossFinished`

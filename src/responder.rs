@@ -18,7 +18,9 @@ use tokio::{
 use crate::{
     Error, NetBenchFlow, NetBenchReceiveStream, NetBenchSendStream, NetBenchSession,
     PROTOCOL_VERSION, Result,
-    config::{LOADED_LATENCY_INTERVAL, MAX_PROBE_RATE_PER_SECOND, THROUGHPUT_SAMPLE_INTERVAL},
+    config::{
+        THROUGHPUT_SAMPLE_INTERVAL, latency_probe_budget, loaded_probe_budget, loss_probe_budget,
+    },
     wire::{
         Capabilities, ControlMessage, ErrorCode, PROBE_MAGIC, Probe, ProbeKind, ServerLimits,
         read_control, write_control,
@@ -640,31 +642,6 @@ fn start_probe_echo(
     Ok(())
 }
 
-fn latency_probe_budget(duration_ms: u32, interval_ms: u32) -> Result<u64> {
-    if interval_ms == 0 {
-        return Err(Error::Protocol(
-            "latency probe interval must be at least one millisecond".to_owned(),
-        ));
-    }
-    Ok(u64::from(duration_ms).div_ceil(u64::from(interval_ms)))
-}
-
-fn loss_probe_budget(duration_ms: u32, rate_per_second: u32) -> Result<u64> {
-    if !(1..=MAX_PROBE_RATE_PER_SECOND).contains(&rate_per_second) {
-        return Err(Error::Protocol(format!(
-            "loss probe rate must be within 1..={MAX_PROBE_RATE_PER_SECOND} per second"
-        )));
-    }
-    Ok((u64::from(duration_ms) * u64::from(rate_per_second)).div_ceil(1_000))
-}
-
-fn loaded_probe_budget(duration: Duration) -> u64 {
-    let requests = duration
-        .as_nanos()
-        .div_ceil(LOADED_LATENCY_INTERVAL.as_nanos());
-    u64::try_from(requests).unwrap_or(u64::MAX)
-}
-
 async fn echo_datagrams(
     session: Arc<dyn NetBenchSession>,
     test_id: u64,
@@ -853,6 +830,7 @@ fn duration_ns(duration: Duration) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use crate::config::MAX_PROBE_RATE_PER_SECOND;
     use std::{collections::VecDeque, future::pending, sync::Mutex};
 
     use async_trait::async_trait;

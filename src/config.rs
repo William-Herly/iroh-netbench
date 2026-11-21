@@ -2,9 +2,37 @@
 
 use std::time::Duration;
 
+use crate::{Error, Result};
+
 pub(crate) const LOADED_LATENCY_INTERVAL: Duration = Duration::from_millis(200);
 pub(crate) const THROUGHPUT_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 pub(crate) const MAX_PROBE_RATE_PER_SECOND: u32 = 1_000;
+
+pub(crate) fn latency_probe_budget(duration_ms: u32, interval_ms: u32) -> Result<u64> {
+    if interval_ms == 0 {
+        return Err(Error::Protocol(
+            "latency probe interval must be at least one millisecond".to_owned(),
+        ));
+    }
+    Ok(u64::from(duration_ms).div_ceil(u64::from(interval_ms)))
+}
+
+pub(crate) fn loss_probe_budget(duration_ms: u32, rate_per_second: u32) -> Result<u64> {
+    if !(1..=MAX_PROBE_RATE_PER_SECOND).contains(&rate_per_second) {
+        return Err(Error::Protocol(format!(
+            "loss probe rate must be within 1..={MAX_PROBE_RATE_PER_SECOND} per second"
+        )));
+    }
+    Ok((u64::from(duration_ms) * u64::from(rate_per_second)).div_ceil(1_000))
+}
+
+pub(crate) fn loaded_probe_budget(duration: Duration) -> u64 {
+    // The responder receives the duration rounded down to whole milliseconds.
+    let requests = duration
+        .as_millis()
+        .div_ceil(LOADED_LATENCY_INTERVAL.as_millis());
+    u64::try_from(requests).unwrap_or(u64::MAX)
+}
 
 /// Parameters for one complete benchmark run.
 #[derive(Debug, Clone, PartialEq, Eq)]

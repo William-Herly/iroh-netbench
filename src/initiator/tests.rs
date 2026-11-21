@@ -206,3 +206,126 @@ fn loss_progress_separates_confirmed_timeout_from_outstanding() {
     assert_eq!(sample.outstanding, 1);
     assert!((sample.timeout_ratio - (1.0 / 3.0)).abs() < f64::EPSILON);
 }
+
+struct ProbeEchoSession {
+    responses: mpsc::UnboundedSender<Vec<u8>>,
+    inbox: tokio::sync::Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+    dropped: Option<u64>,
+    blocked: Option<u64>,
+    response_delay: Duration,
+}
+
+impl ProbeEchoSession {
+    fn new(dropped: Option<u64>, blocked: Option<u64>, response_delay: Duration) -> Self {
+        let (responses, inbox) = mpsc::unbounded_channel();
+        Self {
+            responses,
+            inbox: tokio::sync::Mutex::new(inbox),
+            dropped,
+            blocked,
+            response_delay,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl NetBenchSession for ProbeEchoSession {
+    fn remote_peer_id(&self) -> String {
+        "probe-echo-test".to_owned()
+    }
+
+    fn telemetry(&self) -> NetBenchTelemetry {
+        NetBenchTelemetry::default()
+    }
+
+    fn max_datagram_size(&self) -> Option<usize> {
+        Some(1200)
+    }
+
+    async fn open_bi(&self) -> Result<Box<dyn crate::NetBenchBidirectionalStream>> {
+        unreachable!()
+    }
+
+    async fn accept_bi(&self) -> Result<Box<dyn crate::NetBenchBidirectionalStream>> {
+        unreachable!()
+    }
+
+    async fn send_datagram(&self, bytes: Vec<u8>) -> Result<()> {
+        let mut probe = postcard::from_bytes::<Probe>(&bytes).unwrap();
+        if self.dropped == Some(probe.sequence) {
+            return Ok(());
+        }
+        if self.blocked == Some(probe.sequence) {
+            return std::future::pending().await;
+        }
+        probe.kind = ProbeKind::Response;
+        let response = postcard::to_allocvec(&probe).unwrap();
+        if self.response_delay.is_zero() {
+            self.responses.send(response).unwrap();
+        } else {
+            let responses = self.responses.clone();
+            let delay = self.response_delay;
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                responses.send(response).unwrap();
+            });
+        }
+        Ok(())
+    }
+
+    async fn read_datagram(&self) -> Result<Vec<u8>> {
+        Ok(self.inbox.lock().await.recv().await.unwrap())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn quick_probes_respect_peer_budget_and_count_missing_replies() {
+    let config = NetBenchConfig::quick();
+    let budget = loss_probe_budget(
+        duration_ms(config.loss_duration),
+        config.loss_rate_per_second,
+    )
+    .unwrap();
+    let interval = Duration::from_secs_f64(1.0 / f64::from(config.loss_rate_per_second));
+    for dropped in [None, Some(99)] {
+        let (sender, _events) = mpsc::channel(32);
+        let report = measure_probes(
+            Connection(Arc::new(ProbeEchoSession::new(
+                dropped,
+                None,
+                Duration::ZERO,
+            ))),
+            1,
+            config.loss_duration,
+            interval,
+            budget,
+            config.probe_timeout,
+            ProbeEventMode::Loss(EventSink(sender)),
+        )
+        .await
+        .unwrap()
+        .loss_report();
+        assert_eq!(report.sent, 200);
+        assert_eq!(report.timed_out, u64::from(dropped.is_some()));
+        assert_eq!(report.received, report.sent - report.timed_out);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn send_window_expiry_keeps_waiting_for_sent_probes() {
+    let (sender, _events) = mpsc::channel(32);
+    let session = ProbeEchoSession::new(None, Some(1), Duration::from_millis(30));
+    let report = measure_probes(
+        Connection(Arc::new(session)),
+        1,
+        Duration::from_millis(20),
+        Duration::from_millis(10),
+        2,
+        Duration::from_millis(100),
+        ProbeEventMode::Loss(EventSink(sender)),
+    )
+    .await
+    .unwrap()
+    .loss_report();
+    assert_eq!((report.sent, report.received, report.timed_out), (1, 1, 0));
+}

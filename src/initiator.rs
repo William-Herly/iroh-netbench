@@ -21,7 +21,10 @@ use crate::{
     NetBenchProbeReport, NetBenchReceiveStream, NetBenchReport, NetBenchSendStream,
     NetBenchSession, NetBenchTelemetry, PROTOCOL_VERSION, PathKind, Result, SCHEMA_VERSION,
     ThroughputDirection, ThroughputReport, ThroughputSample, TransportReport,
-    config::{LOADED_LATENCY_INTERVAL, MAX_PROBE_RATE_PER_SECOND, THROUGHPUT_SAMPLE_INTERVAL},
+    config::{
+        LOADED_LATENCY_INTERVAL, MAX_PROBE_RATE_PER_SECOND, THROUGHPUT_SAMPLE_INTERVAL,
+        latency_probe_budget, loaded_probe_budget, loss_probe_budget,
+    },
     statistics::latency_report,
     wire::{
         Capabilities, ControlMessage, PROBE_MAGIC, Probe, ProbeKind, read_control, write_control,
@@ -400,6 +403,10 @@ async fn run_benchmark(
         test_id,
         config.latency_duration,
         config.latency_interval,
+        latency_probe_budget(
+            duration_ms(config.latency_duration),
+            duration_ms(config.latency_interval),
+        )?,
         config.probe_timeout,
         ProbeEventMode::Latency(events.clone()),
     )
@@ -427,6 +434,10 @@ async fn run_benchmark(
         test_id,
         config.loss_duration,
         loss_interval,
+        loss_probe_budget(
+            duration_ms(config.loss_duration),
+            config.loss_rate_per_second,
+        )?,
         config.probe_timeout,
         ProbeEventMode::Loss(events.clone()),
     )
@@ -472,6 +483,7 @@ async fn run_benchmark(
         test_id,
         config.download_duration,
         LOADED_LATENCY_INTERVAL,
+        loaded_probe_budget(config.download_duration),
         config.probe_timeout,
         ProbeEventMode::Latency(events.clone()),
     );
@@ -524,6 +536,7 @@ async fn run_benchmark(
         test_id,
         config.upload_duration,
         LOADED_LATENCY_INTERVAL,
+        loaded_probe_budget(config.upload_duration),
         config.probe_timeout,
         ProbeEventMode::Latency(events.clone()),
     );
@@ -662,6 +675,10 @@ async fn run_probe_benchmark(
         test_id,
         config.latency_duration,
         config.latency_interval,
+        latency_probe_budget(
+            duration_ms(config.latency_duration),
+            duration_ms(config.latency_interval),
+        )?,
         config.probe_timeout,
         ProbeEventMode::Latency(events.clone()),
     )
@@ -688,6 +705,10 @@ async fn run_probe_benchmark(
         test_id,
         config.loss_duration,
         loss_interval,
+        loss_probe_budget(
+            duration_ms(config.loss_duration),
+            config.loss_rate_per_second,
+        )?,
         config.probe_timeout,
         ProbeEventMode::Loss(events.clone()),
     )
@@ -933,6 +954,7 @@ async fn measure_probes(
     test_id: u64,
     duration: Duration,
     interval: Duration,
+    max_requests: u64,
     timeout: Duration,
     mode: ProbeEventMode,
 ) -> Result<ProbeResults> {
@@ -945,9 +967,11 @@ async fn measure_probes(
     let started = Instant::now();
     let send_deadline = started + duration;
     let final_deadline = send_deadline + timeout;
-    let mut ticker = tokio::time::interval(interval.max(Duration::from_millis(1)));
+    let mut ticker = tokio::time::interval_at(started, interval.max(Duration::from_millis(1)));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut progress_ticker = tokio::time::interval(Duration::from_millis(100));
+    let progress_interval = Duration::from_millis(100);
+    let mut progress_ticker =
+        tokio::time::interval_at(started + progress_interval, progress_interval);
     progress_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut sent_at = HashMap::<u64, Instant>::new();
     let mut received = HashSet::<u64>::new();
@@ -958,30 +982,26 @@ async fn measure_probes(
     let mut rtts = Vec::new();
 
     loop {
-        if Instant::now() >= final_deadline {
+        let now = Instant::now();
+        if now >= final_deadline {
+            break;
+        }
+        let sending = sequence < max_requests && now < send_deadline;
+        if !sending && loss_progress(&sent_at, &received, now, timeout).outstanding == 0 {
             break;
         }
         tokio::select! {
-            _ = ticker.tick(), if Instant::now() < send_deadline => {
-                let probe = Probe {
-                    magic: PROBE_MAGIC,
-                    test_id,
-                    sequence,
-                    kind: ProbeKind::Request,
-                };
-                let payload = postcard::to_allocvec(&probe)?;
-                match tokio::time::timeout_at(
-                    send_deadline,
-                    connection.send_datagram_wait(payload),
-                )
-                .await
-                {
-                    Ok(result) => result.map_err(Error::network)?,
-                    Err(_) => break,
+            _ = ticker.tick(), if sending => {
+                if let Some(sent) = send_probe(&connection, test_id, sequence, send_deadline).await? {
+                    sent_at.insert(sequence, sent);
+                    sequence += 1;
+                    if sequence == 1 && matches!(&mode, ProbeEventMode::Loss(_)) {
+                        emit_loss_progress(&mode, &sent_at, &received, timeout);
+                        progress_ticker.reset();
+                    }
                 }
-                sent_at.insert(sequence, Instant::now());
-                sequence += 1;
             }
+            () = tokio::time::sleep_until(send_deadline), if sending => {}
             _ = progress_ticker.tick(), if matches!(&mode, ProbeEventMode::Loss(_)) => {
                 emit_loss_progress(&mode, &sent_at, &received, timeout);
             }
@@ -1018,11 +1038,6 @@ async fn measure_probes(
             }
             () = tokio::time::sleep_until(final_deadline) => break,
         }
-
-        let progress = loss_progress(&sent_at, &received, Instant::now(), timeout);
-        if Instant::now() >= send_deadline && progress.outstanding == 0 {
-            break;
-        }
     }
 
     Ok(ProbeResults {
@@ -1032,6 +1047,31 @@ async fn measure_probes(
         reordered,
         rtts,
     })
+}
+
+async fn send_probe(
+    connection: &Connection,
+    test_id: u64,
+    sequence: u64,
+    send_deadline: Instant,
+) -> Result<Option<Instant>> {
+    // The deadline can pass while select is waiting for the send tick.
+    if Instant::now() >= send_deadline {
+        return Ok(None);
+    }
+    let payload = postcard::to_allocvec(&Probe {
+        magic: PROBE_MAGIC,
+        test_id,
+        sequence,
+        kind: ProbeKind::Request,
+    })?;
+    match tokio::time::timeout_at(send_deadline, connection.send_datagram_wait(payload)).await {
+        Ok(result) => {
+            result.map_err(Error::network)?;
+            Ok(Some(Instant::now()))
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 fn emit_loss_progress(
