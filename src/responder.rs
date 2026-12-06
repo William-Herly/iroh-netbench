@@ -15,7 +15,9 @@ use crate::{
     Error, NetBenchFlow, NetBenchReceiveStream, NetBenchSendStream, NetBenchSession,
     PROTOCOL_VERSION, Result,
     config::{latency_probe_budget, loaded_probe_budget, loss_probe_budget},
-    throughput::{self, CLEANUP_TIMEOUT, Observation, SETUP_TIMEOUT, Window},
+    throughput::{
+        self, MAX_CLEANUP_TIMEOUT, MIN_CLEANUP_TIMEOUT, Observation, SETUP_TIMEOUT, Window,
+    },
     wire::{
         Capabilities, ControlMessage, ErrorCode, PROBE_MAGIC, Probe, ProbeKind, ServerLimits,
         read_control, write_control,
@@ -596,7 +598,7 @@ async fn echo_datagrams(
 
 async fn send_error_best_effort(control_send: &mut SendStream, code: ErrorCode, message: String) {
     let _ = tokio::time::timeout(
-        CLEANUP_TIMEOUT,
+        MIN_CLEANUP_TIMEOUT,
         write_control(control_send, &ControlMessage::Error { code, message }),
     )
     .await;
@@ -630,7 +632,7 @@ async fn serve_download(
     let probe = ProbeEchoTask::spawn(
         Arc::clone(session),
         test_id,
-        budget + CLEANUP_TIMEOUT,
+        budget + MAX_CLEANUP_TIMEOUT,
         loaded_probe_budget(window.measurement),
     );
     throughput::send(
@@ -668,20 +670,25 @@ async fn serve_upload(
     let probe = ProbeEchoTask::spawn(
         Arc::clone(session),
         test_id,
-        window.total() + SETUP_TIMEOUT + CLEANUP_TIMEOUT,
+        window.total() + SETUP_TIMEOUT + MAX_CLEANUP_TIMEOUT,
         loaded_probe_budget(window.measurement),
     );
-    let bytes = tokio::time::timeout(window.total() + SETUP_TIMEOUT + CLEANUP_TIMEOUT, async {
-        throughput::receive(
-            streams,
-            window,
-            UploadObserver {
-                send: control_send,
-                test_id,
-            },
-        )
-        .await
-    })
+    // The initiator owns loaded RTT samples. Keep the peer alive through its
+    // bounded completion allowance without waiting once the transfer ends.
+    let bytes = tokio::time::timeout(
+        window.total() + SETUP_TIMEOUT + MAX_CLEANUP_TIMEOUT,
+        async {
+            throughput::receive(
+                streams,
+                window,
+                UploadObserver {
+                    send: control_send,
+                    test_id,
+                },
+            )
+            .await
+        },
+    )
     .await
     .map_err(|_| Error::Timeout {
         stage: "upload measurement",

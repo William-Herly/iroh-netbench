@@ -2,7 +2,10 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -23,7 +26,7 @@ use crate::{
         loaded_probe_budget, loss_probe_budget,
     },
     statistics::latency_report,
-    throughput::{self, CLEANUP_TIMEOUT, Observation, SETUP_TIMEOUT, Window},
+    throughput::{self, Observation, SETUP_TIMEOUT, Window},
     wire::{
         Capabilities, ControlMessage, PROBE_MAGIC, Probe, ProbeKind, read_control, write_control,
     },
@@ -415,7 +418,7 @@ async fn run_benchmark(
             duration_ms(config.latency_interval),
         )?,
         config.probe_timeout,
-        ProbeEventMode::Latency(events.clone()),
+        ProbeEventMode::Latency(events.clone(), None),
     )
     .await?;
     write_control(&mut control_send, &ControlMessage::StopTest { test_id }).await?;
@@ -462,6 +465,7 @@ async fn run_benchmark(
         measurement: wire_duration(config.download_duration),
     };
     let (download_started, start_download_probes) = tokio::sync::oneshot::channel();
+    let download_rtt_max = AtomicU64::new(0);
     let download_future = download_phase(
         &connection,
         &mut control_send,
@@ -472,6 +476,7 @@ async fn run_benchmark(
         config.chunk_size,
         events,
         download_started,
+        &download_rtt_max,
     );
     let download_probe_future = measure_loaded_latency(
         &connection,
@@ -480,6 +485,7 @@ async fn run_benchmark(
         config.probe_timeout,
         events,
         start_download_probes,
+        &download_rtt_max,
     );
     let (download, download_loaded) = tokio::try_join!(download_future, download_probe_future)?;
     test_id += 1;
@@ -505,6 +511,7 @@ async fn run_benchmark(
         measurement: wire_duration(config.upload_duration),
     };
     let (upload_started, start_upload_probes) = tokio::sync::oneshot::channel();
+    let upload_rtt_max = AtomicU64::new(0);
     let upload_future = upload_phase(
         &connection,
         &mut control_send,
@@ -515,6 +522,7 @@ async fn run_benchmark(
         config.chunk_size,
         events,
         upload_started,
+        &upload_rtt_max,
     );
     let upload_probe_future = measure_loaded_latency(
         &connection,
@@ -523,6 +531,7 @@ async fn run_benchmark(
         config.probe_timeout,
         events,
         start_upload_probes,
+        &upload_rtt_max,
     );
     let (upload, upload_loaded) = tokio::try_join!(upload_future, upload_probe_future)?;
 
@@ -665,7 +674,7 @@ async fn run_probe_benchmark(
             duration_ms(config.latency_interval),
         )?,
         config.probe_timeout,
-        ProbeEventMode::Latency(events.clone()),
+        ProbeEventMode::Latency(events.clone(), None),
     )
     .await?;
     write_control(&mut control_send, &ControlMessage::StopTest { test_id }).await?;
@@ -901,8 +910,8 @@ async fn stabilize_path(
 }
 
 #[derive(Clone)]
-enum ProbeEventMode {
-    Latency(EventSink),
+enum ProbeEventMode<'a> {
+    Latency(EventSink, Option<&'a AtomicU64>),
     Loss(EventSink),
 }
 
@@ -949,7 +958,7 @@ async fn measure_probes(
     interval: Duration,
     max_requests: u64,
     timeout: Duration,
-    mode: ProbeEventMode,
+    mode: ProbeEventMode<'_>,
 ) -> Result<ProbeResults> {
     if connection.max_datagram_size().is_none() {
         return Err(Error::Protocol(
@@ -1042,9 +1051,12 @@ async fn measure_probes(
                 highest_received = Some(highest_received.map_or(probe.sequence, |value| value.max(probe.sequence)));
                 rtts.push(rtt);
                 match &mode {
-                    ProbeEventMode::Latency(events) => events.send(NetBenchEvent::LatencySample(
-                        LatencySample { sequence: probe.sequence, rtt }
-                    )),
+                    ProbeEventMode::Latency(events, loaded_rtt_max) => {
+                        if let Some(maximum) = loaded_rtt_max {
+                            maximum.fetch_max(u64::try_from(rtt.as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
+                        }
+                        events.send(NetBenchEvent::LatencySample(LatencySample { sequence: probe.sequence, rtt }));
+                    }
                     ProbeEventMode::Loss(_) => {}
                 }
             }
@@ -1087,7 +1099,7 @@ async fn send_probe(
 }
 
 fn emit_loss_progress(
-    mode: &ProbeEventMode,
+    mode: &ProbeEventMode<'_>,
     target: u64,
     sent_at: &HashMap<u64, Instant>,
     received: &HashSet<u64>,
@@ -1145,6 +1157,7 @@ async fn measure_loaded_latency(
     timeout: Duration,
     events: &EventSink,
     started: tokio::sync::oneshot::Receiver<()>,
+    loaded_rtt_max: &AtomicU64,
 ) -> Result<ProbeResults> {
     // The throughput future owns the typed setup error if no measurement began.
     if started.await.is_err() {
@@ -1157,7 +1170,7 @@ async fn measure_loaded_latency(
         LOADED_LATENCY_INTERVAL,
         loaded_probe_budget(duration),
         timeout,
-        ProbeEventMode::Latency(events.clone()),
+        ProbeEventMode::Latency(events.clone(), Some(loaded_rtt_max)),
     )
     .await
 }
@@ -1176,6 +1189,7 @@ async fn download_phase(
     chunk_size: u32,
     events: &EventSink,
     probe_start: tokio::sync::oneshot::Sender<()>,
+    loaded_rtt_max: &AtomicU64,
 ) -> Result<ThroughputReport> {
     write_control(
         control_send,
@@ -1229,7 +1243,9 @@ async fn download_phase(
             )),
         })
         .await?;
-    tokio::time::timeout(CLEANUP_TIMEOUT, expect_finished(control_recv, test_id))
+    let cleanup =
+        throughput::cleanup_timeout(Duration::from_nanos(loaded_rtt_max.load(Ordering::Relaxed)));
+    tokio::time::timeout(cleanup, expect_finished(control_recv, test_id))
         .await
         .map_err(|_| Error::Timeout {
             stage: "download cleanup",
@@ -1255,6 +1271,7 @@ async fn upload_phase(
     chunk_size: u32,
     events: &EventSink,
     probe_start: tokio::sync::oneshot::Sender<()>,
+    loaded_rtt_max: &AtomicU64,
 ) -> Result<ThroughputReport> {
     write_control(
         control_send,
@@ -1332,13 +1349,16 @@ async fn upload_phase(
             }
         }
     };
-    let ((), received_bytes) = tokio::time::timeout_at(send_deadline + CLEANUP_TIMEOUT, async {
-        tokio::try_join!(send, receive_report)
-    })
-    .await
-    .map_err(|_| Error::Timeout {
-        stage: "upload completion",
-    })??;
+    let completion = async { tokio::try_join!(send, receive_report) };
+    tokio::pin!(completion);
+    let ((), received_bytes) = tokio::select! {
+        result = &mut completion => result,
+        () = tokio::time::sleep_until(send_deadline) => {
+            let cleanup = throughput::cleanup_timeout(Duration::from_nanos(loaded_rtt_max.load(Ordering::Relaxed)));
+            tokio::time::timeout_at(send_deadline + cleanup, &mut completion)
+                .await.map_err(|_| Error::Timeout { stage: "upload completion" })?
+        }
+    }?;
     Ok(throughput_report(
         received_bytes,
         window.measurement,

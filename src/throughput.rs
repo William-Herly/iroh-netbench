@@ -19,7 +19,14 @@ use crate::{
 };
 
 pub(crate) const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
-pub(crate) const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const MIN_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const MAX_CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub(crate) fn cleanup_timeout(loaded_rtt_max: Duration) -> Duration {
+    loaded_rtt_max
+        .saturating_mul(4)
+        .clamp(MIN_CLEANUP_TIMEOUT, MAX_CLEANUP_TIMEOUT)
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Window {
@@ -219,6 +226,19 @@ mod tests {
     use std::{collections::VecDeque, sync::atomic::AtomicBool};
 
     use super::*;
+
+    #[test]
+    fn cleanup_timeout_follows_loaded_rtt_with_a_floor_and_ceiling() {
+        for (loaded_rtt, expected) in [
+            (Duration::ZERO, Duration::from_secs(5)),
+            (Duration::from_millis(100), Duration::from_secs(5)),
+            (Duration::from_millis(1650), Duration::from_millis(6600)),
+            (Duration::from_secs(4), Duration::from_secs(15)),
+            (Duration::MAX, Duration::from_secs(15)),
+        ] {
+            assert_eq!(cleanup_timeout(loaded_rtt), expected);
+        }
+    }
 
     struct ScriptedStream {
         reads: VecDeque<(Instant, usize)>,
