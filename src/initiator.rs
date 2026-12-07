@@ -1243,13 +1243,17 @@ async fn download_phase(
             )),
         })
         .await?;
-    let cleanup =
-        throughput::cleanup_timeout(Duration::from_nanos(loaded_rtt_max.load(Ordering::Relaxed)));
-    tokio::time::timeout(cleanup, expect_finished(control_recv, test_id))
-        .await
-        .map_err(|_| Error::Timeout {
-            stage: "download cleanup",
-        })??;
+    let cleanup = throughput::download_cleanup_timeout(Duration::from_nanos(
+        loaded_rtt_max.load(Ordering::Relaxed),
+    ));
+    tokio::time::timeout(cleanup, async {
+        write_control(control_send, &ControlMessage::StopTest { test_id }).await?;
+        expect_finished(control_recv, test_id).await
+    })
+    .await
+    .map_err(|_| Error::Timeout {
+        stage: "download cleanup",
+    })??;
     Ok(throughput_report(
         received_bytes,
         window.measurement,
@@ -1308,6 +1312,7 @@ async fn upload_phase(
         upload_streams,
         send_deadline,
         usize::try_from(chunk_size).map_err(Error::network)?,
+        None,
     );
     let receive_report = async {
         let mut probe_start = Some(probe_start);

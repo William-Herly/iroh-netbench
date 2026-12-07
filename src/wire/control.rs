@@ -124,7 +124,7 @@ pub enum ControlMessage {
         /// Receiver measurement duration so far.
         duration_ns: u64,
     },
-    /// Stop an active phase.
+    /// Stop an active probe phase or a download whose receiver has finished measuring.
     StopTest {
         /// Test to stop.
         test_id: u64,

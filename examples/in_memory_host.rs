@@ -1,6 +1,12 @@
 //! Complete host adapter using in-memory Streams and Datagram queues.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use iroh_netbench::{
@@ -20,6 +26,7 @@ struct MemorySession {
     datagram_tx: mpsc::Sender<Vec<u8>>,
     datagram_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
     drop_outbound_datagrams: bool,
+    blocked_stream_cancellations: Option<Arc<AtomicUsize>>,
 }
 
 #[async_trait]
@@ -46,7 +53,10 @@ impl NetBenchSession for MemorySession {
             .send(remote)
             .await
             .map_err(|_| Error::Network("peer Stream dispatcher closed".to_owned()))?;
-        Ok(Box::new(MemoryBi(local)))
+        Ok(Box::new(MemoryBi(
+            local,
+            self.blocked_stream_cancellations.clone(),
+        )))
     }
 
     async fn accept_bi(&self) -> Result<Box<dyn NetBenchBidirectionalStream>> {
@@ -57,7 +67,7 @@ impl NetBenchSession for MemorySession {
             .recv()
             .await
             .ok_or_else(|| Error::Network("peer Stream dispatcher closed".to_owned()))?;
-        Ok(Box::new(MemoryBi(stream)))
+        Ok(Box::new(MemoryBi(stream, None)))
     }
 
     async fn send_datagram(&self, bytes: Vec<u8>) -> Result<()> {
@@ -80,7 +90,7 @@ impl NetBenchSession for MemorySession {
     }
 }
 
-struct MemoryBi(DuplexStream);
+struct MemoryBi(DuplexStream, Option<Arc<AtomicUsize>>);
 
 impl NetBenchBidirectionalStream for MemoryBi {
     fn into_split(
@@ -88,18 +98,30 @@ impl NetBenchBidirectionalStream for MemoryBi {
     ) -> (Box<dyn NetBenchSendStream>, Box<dyn NetBenchReceiveStream>) {
         let (recv, send) = split(self.0);
         (
-            Box::new(MemorySend(Some(send))),
+            Box::new(MemorySend {
+                stream: Some(send),
+                blocked_stream_cancellations: self.1,
+                payload_started: false,
+            }),
             Box::new(MemoryReceive(Some(recv))),
         )
     }
 }
 
-struct MemorySend(Option<WriteHalf<DuplexStream>>);
+struct MemorySend {
+    stream: Option<WriteHalf<DuplexStream>>,
+    blocked_stream_cancellations: Option<Arc<AtomicUsize>>,
+    payload_started: bool,
+}
 
 #[async_trait]
 impl NetBenchSendStream for MemorySend {
     async fn write(&mut self, bytes: &[u8]) -> Result<usize> {
-        self.0
+        if self.blocked_stream_cancellations.is_some() && self.payload_started {
+            return std::future::pending().await;
+        }
+        self.payload_started = true;
+        self.stream
             .as_mut()
             .ok_or_else(|| Error::Network("Stream send half is closed".to_owned()))?
             .write(bytes)
@@ -108,7 +130,7 @@ impl NetBenchSendStream for MemorySend {
     }
 
     async fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
-        self.0
+        self.stream
             .as_mut()
             .ok_or_else(|| Error::Network("Stream send half is closed".to_owned()))?
             .write_all(bytes)
@@ -117,12 +139,15 @@ impl NetBenchSendStream for MemorySend {
     }
 
     fn finish(&mut self) -> Result<()> {
-        self.0.take();
+        self.stream.take();
         Ok(())
     }
 
     fn cancel(&mut self) {
-        self.0.take();
+        if let Some(cancellations) = &self.blocked_stream_cancellations {
+            cancellations.fetch_add(1, Ordering::Relaxed);
+        }
+        self.stream.take();
     }
 }
 
@@ -182,6 +207,7 @@ fn session_pair_with_responder_datagram_drop(
             datagram_tx: datagram_ab_tx,
             datagram_rx: Mutex::new(datagram_ba_rx),
             drop_outbound_datagrams: false,
+            blocked_stream_cancellations: None,
         }),
         Arc::new(MemorySession {
             peer_id: "peer-a".to_owned(),
@@ -190,6 +216,7 @@ fn session_pair_with_responder_datagram_drop(
             datagram_tx: datagram_ba_tx,
             datagram_rx: Mutex::new(datagram_ab_rx),
             drop_outbound_datagrams: drop_responder_datagrams,
+            blocked_stream_cancellations: None,
         }),
     )
 }
@@ -198,7 +225,11 @@ fn flow(session: Arc<MemorySession>, control: DuplexStream) -> NetBenchFlow {
     let (recv, send) = split(control);
     NetBenchFlow::new(
         session,
-        Box::new(MemorySend(Some(send))),
+        Box::new(MemorySend {
+            stream: Some(send),
+            blocked_stream_cancellations: None,
+            payload_started: false,
+        }),
         Box::new(MemoryReceive(Some(recv))),
     )
 }
@@ -272,6 +303,36 @@ mod tests {
         let local = initiator_session.open_bi().await?;
         let remote = responder_session.accept_bi().await?;
         drop((local, remote));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn blocked_download_senders_are_cancelled_before_upload() -> Result<()> {
+        let (initiator_session, mut responder_session) = session_pair();
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        Arc::get_mut(&mut responder_session)
+            .unwrap()
+            .blocked_stream_cancellations = Some(cancelled.clone());
+        let responder_runtime = NetBenchResponder::builder().max_concurrent_tests(1).build();
+        let initiator_runtime = NetBenchInitiator::new();
+
+        for _ in 0..2 {
+            let (initiator_control, responder_control) = duplex(64 * 1024);
+            let initiator_flow = flow(initiator_session.clone(), initiator_control);
+            let responder_flow = flow(responder_session.clone(), responder_control);
+            let mut config = example_config();
+            config.download_warmup = Duration::ZERO;
+            // The mock keeps each sender blocked after its initial payload, even
+            // when the receiver cancels. The run must finish before the 5 s send fallback.
+            config.overall_timeout = Duration::from_secs(3);
+            let (report, ()) = tokio::try_join!(
+                initiator_runtime.run(initiator_flow, config),
+                responder_runtime.serve(responder_flow),
+            )?;
+            assert!(report.download.bits_per_second > 0.0);
+            assert!(report.upload.bits_per_second > 0.0);
+        }
+        assert_eq!(cancelled.load(Ordering::Relaxed), 4);
         Ok(())
     }
 

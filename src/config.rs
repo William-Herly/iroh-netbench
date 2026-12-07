@@ -6,7 +6,7 @@ use crate::{Error, Result};
 
 pub(crate) const LOADED_LATENCY_INTERVAL: Duration = Duration::from_millis(200);
 pub(crate) const THROUGHPUT_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
-pub(crate) const LOSS_SEND_ALLOWANCE: Duration = Duration::from_millis(250);
+pub(crate) const LOSS_SEND_ALLOWANCE: Duration = Duration::from_secs(2);
 pub(crate) const MAX_PROBE_RATE_PER_SECOND: u32 = 1_000;
 
 pub(crate) fn latency_probe_budget(duration_ms: u32, interval_ms: u32) -> Result<u64> {

@@ -21,11 +21,19 @@ use crate::{
 pub(crate) const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const MIN_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const MAX_CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const DOWNLOAD_SEND_GRACE: Duration = SETUP_TIMEOUT;
+const DOWNLOAD_COMPLETION_MARGIN: Duration = Duration::from_secs(1);
 
 pub(crate) fn cleanup_timeout(loaded_rtt_max: Duration) -> Duration {
     loaded_rtt_max
         .saturating_mul(4)
         .clamp(MIN_CLEANUP_TIMEOUT, MAX_CLEANUP_TIMEOUT)
+}
+
+pub(crate) fn download_cleanup_timeout(loaded_rtt_max: Duration) -> Duration {
+    // The receiver starts on first payload, after the sender starts its budget.
+    // Leave time for the reliable terminal response even if StopTest is delayed.
+    cleanup_timeout(loaded_rtt_max).max(DOWNLOAD_SEND_GRACE + DOWNLOAD_COMPLETION_MARGIN)
 }
 
 #[derive(Clone, Copy)]
@@ -197,26 +205,46 @@ pub(crate) async fn send(
     streams: Vec<Box<dyn NetBenchSendStream>>,
     deadline: Instant,
     chunk_size: usize,
+    stop: Option<watch::Receiver<bool>>,
 ) -> Result<()> {
     let chunk = Arc::new(vec![0xA5; chunk_size]);
     let mut tasks = JoinSet::new();
 
     for mut stream in streams {
         let chunk = chunk.clone();
+        let stop = stop.clone();
         tasks.spawn(async move {
-            while Instant::now() < deadline {
-                match tokio::time::timeout_at(deadline, stream.write(&chunk)).await {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(Error::FlowStopped)) | Err(_) => break,
-                    Ok(Err(error)) => return Err(error),
+            let writing = write_until_deadline(stream.as_mut(), &chunk, deadline);
+            let result = if let Some(mut stop) = stop {
+                tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|stopped| *stopped) => Ok(()),
+                    result = writing => result,
                 }
-            }
+            } else {
+                writing.await
+            };
             stream.cancel();
-            Ok(())
+            result
         });
     }
     while let Some(result) = tasks.join_next().await {
         result.map_err(Error::network)??;
+    }
+    Ok(())
+}
+
+async fn write_until_deadline(
+    stream: &mut dyn NetBenchSendStream,
+    chunk: &[u8],
+    deadline: Instant,
+) -> Result<()> {
+    while Instant::now() < deadline {
+        match tokio::time::timeout_at(deadline, stream.write(chunk)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(Error::FlowStopped)) | Err(_) => break,
+            Ok(Err(error)) => return Err(error),
+        }
     }
     Ok(())
 }
@@ -238,6 +266,18 @@ mod tests {
         ] {
             assert_eq!(cleanup_timeout(loaded_rtt), expected);
         }
+    }
+
+    #[test]
+    fn download_cleanup_leaves_room_for_the_sender_fallback_and_reply() {
+        assert_eq!(
+            download_cleanup_timeout(Duration::from_millis(100)),
+            DOWNLOAD_SEND_GRACE + Duration::from_secs(1)
+        );
+        assert_eq!(
+            download_cleanup_timeout(Duration::from_secs(4)),
+            MAX_CLEANUP_TIMEOUT
+        );
     }
 
     struct ScriptedStream {

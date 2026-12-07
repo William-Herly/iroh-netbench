@@ -9,14 +9,19 @@ use std::{
     time::Duration,
 };
 
-use tokio::{sync::Semaphore, task::JoinHandle, time::Instant};
+use tokio::{
+    sync::{Semaphore, watch},
+    task::JoinHandle,
+    time::Instant,
+};
 
 use crate::{
     Error, NetBenchFlow, NetBenchReceiveStream, NetBenchSendStream, NetBenchSession,
     PROTOCOL_VERSION, Result,
-    config::{latency_probe_budget, loaded_probe_budget, loss_probe_budget},
+    config::{LOSS_SEND_ALLOWANCE, latency_probe_budget, loaded_probe_budget, loss_probe_budget},
     throughput::{
-        self, MAX_CLEANUP_TIMEOUT, MIN_CLEANUP_TIMEOUT, Observation, SETUP_TIMEOUT, Window,
+        self, DOWNLOAD_SEND_GRACE, MAX_CLEANUP_TIMEOUT, MIN_CLEANUP_TIMEOUT, Observation,
+        SETUP_TIMEOUT, Window,
     },
     wire::{
         Capabilities, ControlMessage, ErrorCode, PROBE_MAGIC, Probe, ProbeKind, ServerLimits,
@@ -301,9 +306,13 @@ impl NetBenchResponder {
         .await?;
 
         let mut active_probe = None::<ProbeEchoTask>;
+        let mut next_command = None;
 
         loop {
-            let message = read_control(&mut control_recv).await?;
+            let message = match next_command.take() {
+                Some(message) => message,
+                None => read_control(&mut control_recv).await?,
+            };
 
             let result = match message {
                 ControlMessage::StartLatency {
@@ -326,16 +335,21 @@ impl NetBenchResponder {
                     test_id,
                     duration_ms,
                     rate_per_second,
-                    timeout_ms: _,
+                    timeout_ms,
                 } => self
                     .validate_phase(duration_ms)
                     .and_then(|_| loss_probe_budget(duration_ms, rate_per_second))
                     .and_then(|max_requests| {
+                        let response_grace =
+                            Duration::from_millis(u64::from(timeout_ms)).min(LOSS_SEND_ALLOWANCE);
+                        let lifetime = Duration::from_millis(u64::from(duration_ms))
+                            + LOSS_SEND_ALLOWANCE
+                            + response_grace;
                         start_probe_echo(
                             &mut active_probe,
                             Arc::clone(&session),
                             test_id,
-                            self.test_duration,
+                            self.test_duration.max(lifetime),
                             max_requests,
                         )
                     }),
@@ -378,19 +392,18 @@ impl NetBenchResponder {
                     } else {
                         match self.validate_throughput(duration_ms, warmup_ms, streams, chunk_size)
                         {
-                            Ok(window) => {
-                                serve_download(
-                                    connection.clone(),
-                                    &session,
-                                    &mut control_send,
-                                    &mut control_recv,
-                                    test_id,
-                                    window,
-                                    streams,
-                                    chunk_size,
-                                )
-                                .await
-                            }
+                            Ok(window) => serve_download(
+                                connection.clone(),
+                                &session,
+                                &mut control_send,
+                                &mut control_recv,
+                                test_id,
+                                window,
+                                streams,
+                                chunk_size,
+                            )
+                            .await
+                            .map(|command| next_command = command),
                             Err(error) => Err(error),
                         }
                     }
@@ -617,7 +630,7 @@ async fn serve_download(
     window: Window,
     streams: u16,
     chunk_size: u32,
-) -> Result<()> {
+) -> Result<Option<ControlMessage>> {
     let streams = tokio::time::timeout(SETUP_TIMEOUT, async {
         let streams = open_download_streams(connection, streams).await?;
         write_control(control_send, &ControlMessage::TestReady { test_id }).await?;
@@ -628,19 +641,39 @@ async fn serve_download(
     .map_err(|_| Error::Timeout {
         stage: "download readiness",
     })??;
-    let budget = window.total() + SETUP_TIMEOUT;
+    let budget = window.total() + DOWNLOAD_SEND_GRACE;
     let probe = ProbeEchoTask::spawn(
         Arc::clone(session),
         test_id,
         budget + MAX_CLEANUP_TIMEOUT,
         loaded_probe_budget(window.measurement),
     );
-    throughput::send(
+    let (stop, stopped) = watch::channel(false);
+    let sending = throughput::send(
         streams,
         Instant::now() + budget,
         usize::try_from(chunk_size).map_err(Error::network)?,
-    )
-    .await?;
+        Some(stopped),
+    );
+    let command = read_control(control_recv);
+    tokio::pin!(sending, command);
+    let consumed_stop = tokio::select! {
+        biased;
+        message = &mut command => {
+            stop.send_replace(true);
+            sending.await?;
+            match message? {
+                ControlMessage::StopTest { test_id: actual } if actual == test_id => true,
+                _ => return Err(Error::Protocol(format!(
+                    "expected StopTest for active download {test_id}"
+                ))),
+            }
+        }
+        result = &mut sending => {
+            result?;
+            false
+        }
+    };
     probe.stop().await?;
     write_control(
         control_send,
@@ -650,7 +683,17 @@ async fn serve_download(
             duration_ns: duration_ns(window.measurement),
         },
     )
-    .await
+    .await?;
+    if consumed_stop {
+        return Ok(None);
+    }
+
+    // The send fallback may win after the control reader consumed part of a
+    // frame. Keep that read alive and absorb a late stop for this download.
+    match command.await? {
+        ControlMessage::StopTest { test_id: actual } if actual == test_id => Ok(None),
+        next => Ok(Some(next)),
+    }
 }
 
 async fn serve_upload(
@@ -918,6 +961,7 @@ mod tests {
             vec![Box::new(PeerStoppedSend)],
             Instant::now() + Duration::from_millis(1),
             1024,
+            None,
         )
         .await
         .unwrap();

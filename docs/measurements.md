@@ -24,9 +24,11 @@ completed observation.
 
 The initiator and responder use the same probe budget derived from the declared duration and
 cadence. The Quick timeout phase targets 200 probes at 100 per second. Submissions keep their cadence
-after a late wakeup, with a bounded 250 ms allowance beyond the nominal two seconds. The initiator
-collects replies while waiting for transport space and after the send window closes. The report
-gives both the target and the number admitted by the transport.
+after a late wakeup and continue until the target is submitted or the four-second submission limit
+is reached. The limit includes two seconds of allowance beyond the nominal send window. The
+initiator collects replies while waiting for transport space and then observes each admitted
+probe's remaining response deadline. The report gives both the target and the number admitted by
+the transport. The responder bounds its echo count and the extra lifetime for delayed submissions.
 
 Interactive callers receive bounded-cadence cumulative `LossSample` progress with sent, received,
 individually confirmed timeout and still-outstanding counts. The live ratio uses only confirmed
@@ -51,6 +53,14 @@ payload delivered during the declared window, not link-layer capacity or provide
 
 The receiver may stop a throughput Stream at the accounting deadline. `FlowStopped` is considered a
 clean terminal condition only in those throughput loops; the same error elsewhere remains a failure.
+
+At the download deadline the initiator also sends the existing v1 `StopTest` on the control stream.
+The responder checks the active test ID, cancels and joins the data senders, stops probe echoing,
+and returns `TestFinished` before handling the next phase. The sender retains a five-second fallback
+beyond the nominal window and the receiver reserves at least one further second for the reply.
+A matching stop that arrives after the sender has finished is consumed once. An unexpected command
+during an active download fails that benchmark flow. New initiators require responders with this
+download stop behavior. Deploy the library on both Velinka peers for full throughput measurements.
 
 ## Telemetry supplied by the host
 

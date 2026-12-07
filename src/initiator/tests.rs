@@ -253,7 +253,7 @@ impl NetBenchSession for ProbeEchoSession {
     async fn send_datagram(&self, bytes: Vec<u8>) -> Result<()> {
         let mut probe = postcard::from_bytes::<Probe>(&bytes).unwrap();
         if probe.test_id == 199 && probe.sequence == 197 {
-            tokio::time::sleep(Duration::from_millis(26)).await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
         }
         if self.dropped == Some(probe.sequence) {
             return Ok(());
@@ -354,8 +354,8 @@ async fn a_delayed_send_still_completes_the_requested_sample_count() {
         (200, 200, 0)
     );
     let elapsed = started.elapsed();
-    assert!(elapsed > Duration::from_secs(2));
-    assert!(elapsed < Duration::from_millis(2100));
+    assert!(elapsed > Duration::from_millis(2250));
+    assert!(elapsed < Duration::from_millis(2500));
 }
 
 #[tokio::test(start_paused = true)]
@@ -376,6 +376,6 @@ async fn blocked_send_does_not_consume_the_previous_response_deadline() {
     .unwrap()
     .loss_report();
     assert_eq!((report.sent, report.received, report.timed_out), (1, 1, 0));
-    assert!(started.elapsed() >= Duration::from_millis(2250));
-    assert!(started.elapsed() <= Duration::from_millis(2350));
+    assert!(started.elapsed() >= Duration::from_secs(4));
+    assert!(started.elapsed() <= Duration::from_millis(4100));
 }
